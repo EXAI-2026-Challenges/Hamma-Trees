@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+base/
+weights/
+outputs/
+runs/
+cache/
+data/
+*.zip
+*.csv
+!tools/*.csv
+.venv/
