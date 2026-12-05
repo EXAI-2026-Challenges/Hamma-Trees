@@ -28,6 +28,8 @@ class Cfg:
     img_size: int = 256
     neck_dim: int = 512              # 0 -> no neck: bank uses the backbone's pooled feature, head is cosine-linear
     freeze_backbone: bool = False    # train only the head; backbone (incl. BatchNorm stats) stays as pretrained
+    unfreeze_last: int = 0           # with freeze_backbone: also train the last N stages + conv head (LP-FT lite)
+    holdout_classes: list = field(default_factory=list)   # dev only: drop these classes to measure the unknown score
     epochs: int = 20
     batch_size: int = 128
     lr_backbone: float = 6e-4

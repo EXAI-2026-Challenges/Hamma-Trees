@@ -195,14 +195,27 @@ def main(argv=None):
         vids += [vid] * len(fr)
     labels, vids = np.array(labels), np.array(vids)
     del res
+    if cfg.holdout_classes:
+        keep = ~np.isin(labels, cfg.holdout_classes)
+        log(f"holdout classes {cfg.holdout_classes}: dropped {int((~keep).sum())} frames")
+        frames = [f for f, k in zip(frames, keep) if k]
+        labels, vids = labels[keep], vids[keep]
     log(f"frames: {len(frames)}  per class {np.bincount(labels, minlength=10).tolist()}")
 
     model = Student(cfg.student, cfg.neck_dim, a.base_dir, pretrained=cfg.student_pretrained)
     log(f"student {cfg.student}: {check_param_limit(model):,} params")
     if cfg.freeze_backbone:
-        for p in model.backbone.parameters():
+        bb = model.backbone
+        for p in bb.parameters():
             p.requires_grad_(False)
-        log(f"  backbone frozen: training {sum(p.numel() for p in model.parameters() if p.requires_grad):,} params")
+        if cfg.unfreeze_last > 0:   # BatchNorm stats stay frozen (backbone kept in eval mode); only weights train
+            mods = list(bb.blocks)[-cfg.unfreeze_last:] + [getattr(bb, n, None) for n in ("conv_head", "norm_head")]
+            for m in mods:
+                if m is not None:
+                    for p in m.parameters():
+                        p.requires_grad_(True)
+        log(f"  backbone frozen (last {cfg.unfreeze_last} stages trainable): "
+            f"training {sum(p.numel() for p in model.parameters() if p.requires_grad):,} params")
     model = model.to(device).to(memory_format=torch.channels_last)
     ema = train_student(model, frames, labels, cfg, a.seed, device, deadline)
     del model

@@ -13,21 +13,25 @@ The notebook runs **experiments two at a time (one per T4)**, scores them with t
 - Internet: **on**
 - Data: competition dataset attached
 - Secret: **`RCLONE_CONF`**, set to the output of `base64 -w0 ~/.config/rclone/rclone.conf`"""),
-    ("code", """RUN = "clean4"                  # outputs -> Drive: Hamma-Trees/runs/<RUN>
+    ("code", """RUN = "clean5"                  # outputs -> Drive: Hamma-Trees/runs/<RUN>
 REMOTE = "gdrive"
 N_GPUS = 2
 BUDGET = 21                     # minutes per training run (train.sh ends at ~20 min, LR schedule adapts)
 # name -> cfg overrides on top of hamma/config.py defaults
-# Full fine-tuning erased the plant pretraining (clean3 best: private-like F1 0.745). The FROZEN Pl@ntNet
-# backbone + kNN/logreg scored est. public 0.88 / private proxy 0.92 at 512 px in the probe (plantnet1/probe_pn.json).
-# -> freeze the backbone, no neck, cosine-linear head; bank = the backbone's own pooled feature.
-# ~30 min budget: ONE round (one experiment per T4), 10 epochs (only the head trains), tta=1 (4 views, no
-# patch voting: 3x cheaper bank/eval/predict at 512 px; the probe scored 0.88 with a single view)
-FRZ = ["freeze_backbone=1", "neck_dim=0", "knn_k=10", "epochs=10", "tta=1"]
+# clean4: FROZEN Pl@ntNet backbone + cosine-linear head, 384 px (J_frz384 / blend): private-like F1 0.916, est. public
+# 0.885 (full fine-tuning had erased the plant pretraining: 0.745). J_frz384 is pulled in as the baseline to beat.
+# clean5 (~37 min, 3 rounds): patch voting, LP-FT-lite (last stages, tiny LR, BN frozen), and two held-out-class
+# runs (H*) that MEASURE the unknown-score AUROC and pick unk_w (never eligible as the label winner).
+FRZ = ["freeze_backbone=1", "neck_dim=0", "knn_k=10", "epochs=10", "tta=1", "img_size=384"]
+FT = ["lr_backbone=2e-5", "lr_head_mult=150"]   # backbone 2e-5, head stays at 3e-3
 EXPERIMENTS = {
-    "K_frz512": FRZ + ["img_size=512"],   # closest to the best probe (512 px: est 0.879)
-    "J_frz384": FRZ + ["img_size=384"],   # cheaper fallback (probe 384 px: est 0.875)
+    "A_tta3":    FRZ + ["tta=3"],                       # round 1 (tta=3 overrides tta=1: later --set wins)
+    "H1_hold18": FRZ + ["holdout_classes=[1,8]"],       # round 1: Caryota + Ceiba unseen
+    "B_ft1":     FRZ + FT + ["unfreeze_last=1"],        # round 2
+    "H2_hold59": FRZ + ["holdout_classes=[5,9]"],       # round 2: Platanus + Ginkgo unseen
+    "C_ft2":     FRZ + FT + ["unfreeze_last=2"],        # round 3 (alone)
 }
+BASELINE = "runs/clean4/exp/J_frz384"                   # clean4 winner: weights + sandbox.json, competes in the leaderboard
 EXTRA_BASE = []                                                       # pretrained files needed besides the default (D_atto_ref done in clean1)
 CONSENSUS = "runs/run6/diag/per_photo.csv"                           # stored pseudo-labels used only by the estimator
 
@@ -56,9 +60,10 @@ print("DATA =", DATA)"""),
 for m in EXTRA_BASE:
     !cd {CODE} && python tools/fetch_base.py --models {m} 2>&1 | grep -v -i warn
 !cat {CODE}/base/SOURCE.txt
-!rclone copy {REMOTE}:Hamma-Trees/{CONSENSUS} {OUT}/consensus -q && ls {OUT}/consensus"""),
+!rclone copy {REMOTE}:Hamma-Trees/{CONSENSUS} {OUT}/consensus -q && ls {OUT}/consensus
+!rclone copy {REMOTE}:Hamma-Trees/{BASELINE} {OUT}/exp/{os.path.basename(BASELINE)} -q && ls {OUT}/exp/{os.path.basename(BASELINE)}"""),
     ("code", """# helpers
-KEEP = re.compile(r"frames:|params|step .*/|time-adapted|max GPU|saved|wrote|loaded|Error|Traceback|CHECK|format|shuffled|half|sha256|bundle:")
+KEEP = re.compile(r"frames:|holdout|AUROC|params|step .*/|time-adapted|max GPU|saved|wrote|loaded|Error|Traceback|CHECK|format|shuffled|half|sha256|bundle:")
 def run(cmd, log):
     t = time.time()
     r = subprocess.run(f"set -o pipefail; {cmd} 2>&1 | tee {log}", shell=True, executable="/bin/bash", stdout=subprocess.PIPE, text=True)
@@ -107,21 +112,35 @@ def predict_check_bundle(wdir, tag):
 run(f"cd {CODE} && DATA_DIR={DATA} OUT_DIR={OUT}/_decode SEED=0 CACHE_DIR=/tmp/frame_cache bash train.sh --decode_only", f"{OUT}/decode.log")
 run_parallel(EXPERIMENTS)"""),
     ("code", """# leaderboard (offline estimator) + winner -> CSV, reproducibility check, bundle
-rows = []
+rows, unk = [], []
+FW_DEFAULT = {"ce": [1, 0, 0], "proto": [0, 1, 0], "knn": [0, 0, 1], "blend": [0.5, 0.25, 0.25], "equal": [1/3, 1/3, 1/3]}
 for f in sorted(glob.glob(f"{OUT}/exp/*/sandbox.json")):
     r = json.load(open(f))
+    if r.get("holdout"):                      # held-out-class runs only measure the unknown score
+        if r.get("unk_auroc"):
+            unk.append(r["unk_auroc"])
+        continue
     for fn, m in r["fusions"].items():
-        rows.append({"model": r["name"], "fusion": fn, "f1_private_like": m["f1_private_like"], "f1_public_like": m["f1_public_like"],
+        rows.append({"model": r["name"], "fusion": fn, "w": m.get("w", FW_DEFAULT.get(fn)),
+                     "f1_private_like": m["f1_private_like"], "f1_public_like": m["f1_public_like"],
                      "est_public": m["est_public_lb"], "est_final": m["est_final"],
                      "ceiba": m["per_class"]["8"]["recall"], "ficus": m["per_class"]["6"]["recall"]})
 lbt = pd.DataFrame(rows).sort_values(["f1_private_like", "est_public"], ascending=False).reset_index(drop=True)
-display(lbt.head(15))
+display(lbt.drop(columns="w").head(15))
 best = lbt.iloc[0]
 print(f"WINNER: {best.model} / {best.fusion}: private-like F1 {best.f1_private_like:.3f}, est public {best.est_public:.3f}")
-FW = {"ce": "1 0 0", "proto": "0 1 0", "knn": "0 0 1", "blend": "0.5 0.25 0.25", "equal": "0.3333 0.3333 0.3334"}[best.fusion]
+FW = " ".join(f"{v:.4f}" for v in best.w)
+UW = ""
+if unk:   # unknown-score weights: best mean AUROC over the held-out-class runs
+    ut = pd.DataFrame({k: {c: v["auroc"] for c, v in u.items()} for k, u in enumerate(unk)})
+    ut["mean"] = ut.mean(1)
+    display(ut.sort_values("mean", ascending=False))
+    bu = ut["mean"].idxmax()
+    UW = "--unk_w " + " ".join(str(v) for v in unk[0][bu]["w"])
+    print(f"unknown score: {bu} (mean held-out AUROC {ut.loc[bu, 'mean']:.3f}; default ml+maha {ut.loc['ml+maha', 'mean']:.3f})")
 wdir = f"{OUT}/winner_{best.model}"
 !rm -rf {wdir} && mkdir -p {wdir} && cp {OUT}/exp/{best.model}/*.safetensors {wdir}/
-!cd {CODE} && python tools/set_fusion.py {wdir} --fuse_w {FW}
+!cd {CODE} && python tools/set_fusion.py {wdir} --fuse_w {FW} {UW}
 predict_check_bundle(wdir, f"{best.model}_{best.fusion}")"""),
     ("md", """**Submitting:**
 - Download `out/<RUN>/submission_<winner>.csv` from the Output panel, or from Drive under `runs/<RUN>`.
